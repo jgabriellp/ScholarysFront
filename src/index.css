@@ -78,6 +78,7 @@ body {
   }
   .dp-titulo-info { font-weight: 400; }
   .dp-vazio { font-style: italic; }
+  .dp-legenda { font-size: 7.5pt; margin-top: 2pt !important; }
 
   .dp-tabela { width: 100%; border-collapse: collapse; }
   .dp-tabela th,

@@ -10,11 +10,14 @@ function fmt(valor) {
   return Number(valor).toFixed(1);
 }
 
+// Falta justificada vem como false em "dias"; é identificada por "diasJustificados"
 function diasComFalta(mes) {
+  const justificados = new Set((mes.diasJustificados ?? []).map(Number));
   return Object.entries(mes.dias ?? {})
     .filter(([, presente]) => presente === false)
     .map(([dia]) => Number(dia))
-    .sort((a, b) => a - b);
+    .sort((a, b) => a - b)
+    .map((dia) => (justificados.has(dia) ? `${dia}J` : String(dia)));
 }
 
 function Frequencia({ frequencia }) {
@@ -25,6 +28,8 @@ function Frequencia({ frequencia }) {
         Frequência
         <span className="dp-titulo-info">
           {fmt(frequencia.frequencia)}% · {frequencia.totalFaltas} falta(s)
+          {(frequencia.totalJustificadas ?? 0) > 0 &&
+            ` · ${frequencia.totalJustificadas} justificada(s)`}
         </span>
       </h2>
       {frequencia.meses.length === 0 ? (
@@ -33,8 +38,9 @@ function Frequencia({ frequencia }) {
         <table className="dp-tabela">
           <thead>
             <tr>
-              <th style={{ width: "22%" }}>Mês</th>
-              <th style={{ width: "10%" }}>Faltas</th>
+              <th style={{ width: "20%" }}>Mês</th>
+              <th style={{ width: "9%" }}>Faltas</th>
+              <th style={{ width: "11%" }}>Justificadas</th>
               <th>Dias com falta</th>
             </tr>
           </thead>
@@ -45,12 +51,18 @@ function Frequencia({ frequencia }) {
                 <tr key={mes.mes}>
                   <td>{mes.mesNome}</td>
                   <td className="dp-centro">{mes.totalFaltas}</td>
+                  <td className="dp-centro">{mes.totalJustificadas ?? 0}</td>
                   <td>{dias.length ? dias.join(", ") : "—"}</td>
                 </tr>
               );
             })}
           </tbody>
         </table>
+      )}
+      {frequencia.meses.length > 0 && (
+        <p className="dp-legenda">
+          J = falta justificada (não conta no total de faltas nem no percentual)
+        </p>
       )}
     </section>
   );

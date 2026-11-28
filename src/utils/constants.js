@@ -49,3 +49,11 @@ export const DIAS_SEMANA_LABELS = {
   5: 'Sex',
   6: 'Sáb',
 };
+
+// Perfis que podem justificar faltas (PUT /api/Frequencia/justificar)
+export const ROLES_JUSTIFICAR_FALTA = [
+  ROLES.Admin,
+  ROLES.Diretor,
+  ROLES.Coordenador,
+  ROLES.Professor,
+];

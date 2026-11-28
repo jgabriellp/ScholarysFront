@@ -10,16 +10,22 @@ import {
   Alert,
 } from "react-bootstrap";
 import { ClipboardList } from "lucide-react";
-import { getFrequenciaByTurmaData, lancaFrequencia } from "../api/frequencia";
+import {
+  getFrequenciaByTurmaData,
+  lancaFrequencia,
+  justificarFalta,
+} from "../api/frequencia";
 import { getTurmasByAnoLetivo, getTurmasByProfessor } from "../api/turmas";
 import { carregarAnosLetivos } from "../api/anoLetivo";
 import { getAlunosByTurma } from "../api/alunos";
 import { useAuth } from "../contexts/AuthContext";
-import { ROLES } from "../utils/constants";
+import { ROLES, ROLES_JUSTIFICAR_FALTA } from "../utils/constants";
 
 export default function Frequencia() {
   const { user } = useAuth();
   const canSave = user.role === ROLES.Admin || user.role === ROLES.Professor;
+  // Diretor/Coordenador não lançam chamada, mas podem justificar faltas já lançadas
+  const canJustify = ROLES_JUSTIFICAR_FALTA.includes(user.role);
   const today = new Date().toISOString().split("T")[0];
 
   const [anosLetivos, setAnosLetivos] = useState([]);
@@ -27,6 +33,9 @@ export default function Frequencia() {
   const [alunos, setAlunos] = useState([]);
   const [presencas, setPresencas] = useState({});
   const [observacoes, setObservacoes] = useState({});
+  const [justificadas, setJustificadas] = useState({});
+  const [chamadaLancada, setChamadaLancada] = useState(false);
+  const [salvandoJustificativa, setSalvandoJustificativa] = useState(null);
 
   const [anoLetivoSelecionado, setAnoLetivoSelecionado] = useState("");
   const [turmaSelecionada, setTurmaSelecionada] = useState("");
@@ -56,6 +65,8 @@ export default function Frequencia() {
     setAlunos([]);
     setPresencas({});
     setObservacoes({});
+    setJustificadas({});
+    setChamadaLancada(false);
     if (!anoLetivoSelecionado) return;
 
     setLoadingTurmas(true);
@@ -77,6 +88,8 @@ export default function Frequencia() {
       setAlunos([]);
       setPresencas({});
       setObservacoes({});
+      setJustificadas({});
+      setChamadaLancada(false);
       return;
     }
 
@@ -95,6 +108,8 @@ export default function Frequencia() {
         );
 
         const obsDefaults = {};
+        const justDefaults = {};
+        let lancada = false;
         try {
           const { data: freq } = await getFrequenciaByTurmaData(
             turmaSelecionada,
@@ -104,13 +119,17 @@ export default function Frequencia() {
           freq.alunos.forEach((a) => {
             defaults[a.alunoId] = a.presente;
             if (a.observacao) obsDefaults[a.alunoId] = a.observacao;
+            if (a.justificada) justDefaults[a.alunoId] = true;
           });
+          lancada = true;
         } catch {
           /* sem registro para esta data — mantém todos presentes */
         }
 
         setPresencas(defaults);
         setObservacoes(obsDefaults);
+        setJustificadas(justDefaults);
+        setChamadaLancada(lancada);
       } finally {
         if (!cancelled) setLoadingAlunos(false);
       }
@@ -123,11 +142,36 @@ export default function Frequencia() {
   }, [turmaSelecionada, data]);
 
   function togglePresenca(alunoId) {
-    setPresencas((prev) => ({ ...prev, [alunoId]: !prev[alunoId] }));
+    const ficaPresente = !(presencas[alunoId] ?? true);
+    setPresencas((prev) => ({ ...prev, [alunoId]: ficaPresente }));
+    // Presença remove a justificativa (o backend faz o mesmo)
+    if (ficaPresente) setJustificadas((prev) => ({ ...prev, [alunoId]: false }));
   }
 
   function marcarTodos(presente) {
     setPresencas(Object.fromEntries(alunos.map((a) => [a.id, presente])));
+    if (presente) setJustificadas({});
+  }
+
+  // Diretor/Coordenador: justifica uma falta por vez numa chamada já lançada
+  async function salvarJustificativa(alunoId) {
+    setSalvandoJustificativa(alunoId);
+    setError("");
+    setSuccess("");
+    try {
+      await justificarFalta({
+        turmaId: Number(turmaSelecionada),
+        data,
+        alunoId,
+        justificada: !!justificadas[alunoId],
+        observacao: observacoes[alunoId] || null,
+      });
+      setSuccess("Justificativa salva com sucesso!");
+    } catch (err) {
+      setError(err.response?.data?.message || "Erro ao salvar a justificativa.");
+    } finally {
+      setSalvandoJustificativa(null);
+    }
   }
 
   async function handleSave() {
@@ -146,12 +190,19 @@ export default function Frequencia() {
         turmaId: Number(turmaSelecionada),
         anoLetivoId: Number(anoLetivoSelecionado),
         data,
-        alunos: alunos.map((a) => ({
-          alunoId: a.id,
-          presente: presencas[a.id] ?? true,
-          ...(observacoes[a.id] ? { observacao: observacoes[a.id] } : {}),
-        })),
+        // Reenvia sempre a justificativa e a observação atuais (vindas do GET ou
+        // editadas aqui): a observação omitida seria apagada pelo backend.
+        alunos: alunos.map((a) => {
+          const presente = presencas[a.id] ?? true;
+          return {
+            alunoId: a.id,
+            presente,
+            justificada: !presente && !!justificadas[a.id],
+            ...(observacoes[a.id] ? { observacao: observacoes[a.id] } : {}),
+          };
+        }),
       });
+      setChamadaLancada(true);
       setSuccess("Frequência registrada com sucesso!");
     } catch (err) {
       setError(err.response?.data?.message || "Erro ao registrar frequência.");
@@ -160,8 +211,14 @@ export default function Frequencia() {
     }
   }
 
-  const totalPresentes = Object.values(presencas).filter(Boolean).length;
-  const totalFaltas = alunos.length - totalPresentes;
+  const totalPresentes = alunos.filter((a) => presencas[a.id] ?? true).length;
+  const totalJustificadas = alunos.filter(
+    (a) => !(presencas[a.id] ?? true) && justificadas[a.id],
+  ).length;
+  const totalFaltas = alunos.length - totalPresentes - totalJustificadas;
+  // Quem pode mexer na justificativa nesta tela
+  const podeEditarJustificativa = canSave || (canJustify && chamadaLancada);
+  const justificaPorLinha = !canSave && canJustify && chamadaLancada;
 
   if (loadingSelects) {
     return (
@@ -288,6 +345,9 @@ export default function Frequencia() {
                   <span className="text-danger">
                     Faltas: <strong>{totalFaltas}</strong>
                   </span>
+                  <span className="text-warning-emphasis">
+                    Justificadas: <strong>{totalJustificadas}</strong>
+                  </span>
                 </div>
                 {canSave && (
                   <div className="d-flex gap-2">
@@ -334,10 +394,17 @@ export default function Frequencia() {
                   {alunos.map((aluno) => {
                     const presente = presencas[aluno.id] ?? true;
                     const obs = observacoes[aluno.id] ?? "";
+                    const justificada = !presente && !!justificadas[aluno.id];
                     return (
                       <tr
                         key={aluno.id}
-                        className={!presente ? "table-danger" : ""}
+                        className={
+                          presente
+                            ? ""
+                            : justificada
+                              ? "table-warning"
+                              : "table-danger"
+                        }
                       >
                         <td className="ps-4 text-muted">
                           {aluno.numeroChamada}
@@ -355,6 +422,10 @@ export default function Frequencia() {
                                 <span className="text-success small fw-medium">
                                   Presente
                                 </span>
+                              ) : justificada ? (
+                                <span className="text-warning-emphasis small fw-medium">
+                                  Falta justificada
+                                </span>
                               ) : (
                                 <span className="text-danger small fw-medium">
                                   Falta
@@ -365,21 +436,49 @@ export default function Frequencia() {
                         </td>
                         <td>
                           {!presente ? (
-                            <Form.Control
-                              size="sm"
-                              type="text"
-                              placeholder="Ex: Atestado médico"
-                              value={obs}
-                              onChange={(e) =>
-                                canSave &&
-                                setObservacoes((prev) => ({
-                                  ...prev,
-                                  [aluno.id]: e.target.value,
-                                }))
-                              }
-                              readOnly={!canSave}
-                              style={{ maxWidth: 340 }}
-                            />
+                            <div className="d-flex flex-wrap align-items-center gap-2">
+                              <Form.Check
+                                type="checkbox"
+                                id={`justificada-${aluno.id}`}
+                                label={<span className="small">Falta justificada</span>}
+                                checked={justificada}
+                                disabled={!podeEditarJustificativa}
+                                onChange={(e) =>
+                                  setJustificadas((prev) => ({
+                                    ...prev,
+                                    [aluno.id]: e.target.checked,
+                                  }))
+                                }
+                              />
+                              <Form.Control
+                                size="sm"
+                                type="text"
+                                placeholder="Ex: Atestado médico"
+                                value={obs}
+                                onChange={(e) =>
+                                  podeEditarJustificativa &&
+                                  setObservacoes((prev) => ({
+                                    ...prev,
+                                    [aluno.id]: e.target.value,
+                                  }))
+                                }
+                                readOnly={!podeEditarJustificativa}
+                                style={{ maxWidth: 280 }}
+                              />
+                              {justificaPorLinha && (
+                                <Button
+                                  size="sm"
+                                  variant="outline-primary"
+                                  onClick={() => salvarJustificativa(aluno.id)}
+                                  disabled={salvandoJustificativa === aluno.id}
+                                >
+                                  {salvandoJustificativa === aluno.id && (
+                                    <Spinner size="sm" className="me-1" />
+                                  )}
+                                  Salvar
+                                </Button>
+                              )}
+                            </div>
                           ) : obs ? (
                             <small className="text-muted fst-italic">
                               {obs}

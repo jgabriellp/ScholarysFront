@@ -9,15 +9,25 @@ import {
   Spinner,
   Alert,
   Badge,
+  Modal,
 } from "react-bootstrap";
 import { FileText, Printer } from "lucide-react";
 import { getDiarioMaternal, getDiarioFundamental } from "../api/diario";
 import { getTurmasByAnoLetivo, getTurmasByProfessor } from "../api/turmas";
 import { carregarAnosLetivos } from "../api/anoLetivo";
 import { getAlunosByTurma, getAlunoByUsuario } from "../api/alunos";
+import {
+  getFrequenciaByTurmaData,
+  justificarFalta,
+} from "../api/frequencia";
 import { useAuth } from "../contexts/AuthContext";
 import DiarioImpressao from "../components/DiarioImpressao";
-import { ROLES, SEGMENTOS, SEGMENTO_LABELS } from "../utils/constants";
+import {
+  ROLES,
+  ROLES_JUSTIFICAR_FALTA,
+  SEGMENTOS,
+  SEGMENTO_LABELS,
+} from "../utils/constants";
 
 function fmt(valor) {
   if (valor == null) return "—";
@@ -41,8 +51,40 @@ function FreqBadge({ freq }) {
   return <Badge bg={bg}>{fmt(freq)}%</Badge>;
 }
 
-function FrequenciaSection({ frequencia }) {
+// Dias de falta do mês. A falta justificada vem como false em "dias" e é
+// identificada por "diasJustificados".
+function faltasDoMes(mes) {
+  const justificados = new Set((mes.diasJustificados ?? []).map(Number));
+  return Object.entries(mes.dias ?? {})
+    .filter(([, presente]) => presente === false)
+    .map(([dia]) => ({ dia: Number(dia), justificada: justificados.has(Number(dia)) }))
+    .sort((x, y) => x.dia - y.dia);
+}
+
+function DiaFalta({ dia, justificada, onClick }) {
+  const cls = `badge ${justificada ? "text-bg-warning" : "text-bg-danger"} fw-medium`;
+  const conteudo = (
+    <>
+      {dia} {justificada ? "J" : "F"}
+    </>
+  );
+  if (!onClick) return <span className={cls}>{conteudo}</span>;
+  return (
+    <button
+      type="button"
+      className={`${cls} border-0`}
+      onClick={onClick}
+      title={justificada ? "Falta justificada — clique para editar" : "Clique para justificar"}
+      style={{ cursor: "pointer" }}
+    >
+      {conteudo}
+    </button>
+  );
+}
+
+function FrequenciaSection({ frequencia, onClickFalta }) {
   if (!frequencia) return null;
+  const totalJustificadas = frequencia.totalJustificadas ?? 0;
   return (
     <Card className="border-0 shadow-sm mb-3">
       <Card.Header className="bg-white border-bottom py-2 px-4 d-flex justify-content-between align-items-center">
@@ -51,6 +93,7 @@ function FrequenciaSection({ frequencia }) {
           <FreqBadge freq={frequencia.frequencia} />
           <small className="text-muted">
             {frequencia.totalFaltas} falta(s)
+            {totalJustificadas > 0 && ` · ${totalJustificadas} justificada(s)`}
           </small>
         </div>
       </Card.Header>
@@ -60,27 +103,58 @@ function FrequenciaSection({ frequencia }) {
             Nenhuma frequência registrada.
           </p>
         ) : (
-          <Row className="g-2">
-            {frequencia.meses.map((mes) => {
-              const diasFalta = Object.entries(mes.dias)
-                .filter(([, presente]) => presente === false)
-                .map(([dia]) => dia)
-                .sort((a, b) => Number(a) - Number(b));
-
-              return (
-                <Col key={mes.mes} xs={12} sm={6} md={4}>
-                  <div className="border rounded p-2">
-                    <p className="fw-medium small mb-1">{mes.mesNome}</p>
-                    <p className="text-muted small mb-0">
-                      {mes.totalFaltas === 0
-                        ? "Sem faltas"
-                        : `${mes.totalFaltas} falta(s) — dias: ${diasFalta.join(", ")}`}
-                    </p>
-                  </div>
-                </Col>
-              );
-            })}
-          </Row>
+          <>
+            <div className="d-flex flex-wrap align-items-center gap-3 small text-muted mb-2">
+              <span>P = presente</span>
+              <span>
+                <span className="badge text-bg-danger">F</span> = falta
+              </span>
+              <span>
+                <span className="badge text-bg-warning">J</span> = falta
+                justificada (não conta como falta)
+              </span>
+              {onClickFalta && <span>Clique numa falta para justificar.</span>}
+            </div>
+            <Row className="g-2">
+              {frequencia.meses.map((mes) => {
+                const faltas = faltasDoMes(mes);
+                const justificadasMes = mes.totalJustificadas ?? 0;
+                return (
+                  <Col key={mes.mes} xs={12} sm={6} md={4}>
+                    <div className="border rounded p-2 h-100">
+                      <p className="fw-medium small mb-1">
+                        {mes.mesNome}
+                        <span className="text-muted fw-normal">
+                          {" "}
+                          · {mes.totalFaltas} falta(s)
+                          {justificadasMes > 0 &&
+                            ` · ${justificadasMes} justificada(s)`}
+                        </span>
+                      </p>
+                      {faltas.length === 0 ? (
+                        <p className="text-muted small mb-0">Sem faltas</p>
+                      ) : (
+                        <div className="d-flex flex-wrap gap-1">
+                          {faltas.map((f) => (
+                            <DiaFalta
+                              key={f.dia}
+                              dia={f.dia}
+                              justificada={f.justificada}
+                              onClick={
+                                onClickFalta
+                                  ? () => onClickFalta(mes.mes, f.dia, f.justificada)
+                                  : undefined
+                              }
+                            />
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </Col>
+                );
+              })}
+            </Row>
+          </>
         )}
       </Card.Body>
     </Card>
@@ -228,6 +302,14 @@ export default function Diario() {
   const [loadingAlunos, setLoadingAlunos] = useState(false);
   const [loadingDiario, setLoadingDiario] = useState(false);
   const [erro, setErro] = useState("");
+  const [recarga, setRecarga] = useState(0);
+
+  // Justificar falta (clique num dia de falta no grid de frequência)
+  const canJustify = !isAluno && ROLES_JUSTIFICAR_FALTA.includes(user.role);
+  const [justificando, setJustificando] = useState(null); // { data, justificada, observacao }
+  const [carregandoJust, setCarregandoJust] = useState(false);
+  const [salvandoJust, setSalvandoJust] = useState(false);
+  const [erroJust, setErroJust] = useState("");
 
   // Aluno: busca o próprio cadastro no ano informado (sem ano = ano corrente).
   // O ano é definido antes da busca para que o erro de "sem matrícula" não seja
@@ -352,7 +434,52 @@ export default function Diario() {
       .then(({ data }) => setDiario(data))
       .catch(() => setErro("Não foi possível carregar o diário."))
       .finally(() => setLoadingDiario(false));
-  }, [alunoSelecionado, anoLetivoSelecionado, segmento]);
+  }, [alunoSelecionado, anoLetivoSelecionado, segmento, recarga]);
+
+  async function abrirJustificativa(mes, dia, justificada) {
+    const pad = (n) => String(n).padStart(2, "0");
+    const dataFalta = `${diario.anoLetivo}-${pad(mes)}-${pad(dia)}`;
+    setErroJust("");
+    setJustificando({ data: dataFalta, justificada: true, jaJustificada: justificada, observacao: "" });
+    // Busca a observação já registrada na chamada daquele dia
+    setCarregandoJust(true);
+    try {
+      const { data: freq } = await getFrequenciaByTurmaData(turmaSelecionada, dataFalta);
+      const registro = freq.alunos?.find((a) => String(a.alunoId) === String(alunoSelecionado));
+      if (registro) {
+        setJustificando((j) =>
+          j && j.data === dataFalta
+            ? { ...j, observacao: registro.observacao ?? "" }
+            : j,
+        );
+      }
+    } catch {
+      /* sem observação para pré-preencher */
+    } finally {
+      setCarregandoJust(false);
+    }
+  }
+
+  async function salvarJustificativa(e) {
+    e.preventDefault();
+    setSalvandoJust(true);
+    setErroJust("");
+    try {
+      await justificarFalta({
+        turmaId: Number(turmaSelecionada),
+        data: justificando.data,
+        alunoId: Number(alunoSelecionado),
+        justificada: justificando.justificada,
+        observacao: justificando.observacao || null,
+      });
+      setJustificando(null);
+      setRecarga((r) => r + 1);
+    } catch (err) {
+      setErroJust(err.response?.data?.message || "Erro ao salvar a justificativa.");
+    } finally {
+      setSalvandoJust(false);
+    }
+  }
 
   if (loadingSelects) {
     return (
@@ -528,7 +655,12 @@ export default function Diario() {
             </Card.Body>
           </Card>
 
-          <FrequenciaSection frequencia={diario.frequencia} />
+          <FrequenciaSection
+            frequencia={diario.frequencia}
+            onClickFalta={
+              canJustify && turmaSelecionada ? abrirJustificativa : undefined
+            }
+          />
 
           {segmento === SEGMENTOS.Fundamental && (
             <NotasFundamental
@@ -544,6 +676,76 @@ export default function Diario() {
           )}
         </div>
       ) : null}
+
+      <Modal show={!!justificando} onHide={() => setJustificando(null)} centered>
+        <Form onSubmit={salvarJustificativa}>
+          <Modal.Header closeButton>
+            <Modal.Title className="fs-6 fw-bold">Justificar falta</Modal.Title>
+          </Modal.Header>
+          <Modal.Body>
+            {erroJust && (
+              <Alert variant="danger" className="py-2 small">
+                {erroJust}
+              </Alert>
+            )}
+            {justificando && (
+              <>
+                <p className="small mb-3">
+                  <strong>{diario?.alunoNome}</strong> ·{" "}
+                  {justificando.data.split("-").reverse().join("/")}
+                </p>
+                {carregandoJust ? (
+                  <div className="d-flex align-items-center gap-2 small text-muted">
+                    <Spinner size="sm" variant="secondary" /> Carregando...
+                  </div>
+                ) : (
+                  <>
+                    <Form.Check
+                      type="checkbox"
+                      id="justificar-falta"
+                      className="mb-3"
+                      label="Falta justificada"
+                      checked={justificando.justificada}
+                      onChange={(e) =>
+                        setJustificando((j) => ({ ...j, justificada: e.target.checked }))
+                      }
+                    />
+                    <Form.Group>
+                      <Form.Label className="small fw-medium">Observação</Form.Label>
+                      <Form.Control
+                        value={justificando.observacao}
+                        onChange={(e) =>
+                          setJustificando((j) => ({ ...j, observacao: e.target.value }))
+                        }
+                        placeholder="Ex: Atestado médico"
+                      />
+                    </Form.Group>
+                    {justificando.jaJustificada && !justificando.justificada && (
+                      <Form.Text className="text-danger">
+                        Ao salvar, a justificativa será desfeita e a falta voltará a contar.
+                      </Form.Text>
+                    )}
+                  </>
+                )}
+              </>
+            )}
+          </Modal.Body>
+          <Modal.Footer>
+            <Button variant="secondary" size="sm" onClick={() => setJustificando(null)}>
+              Cancelar
+            </Button>
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              disabled={salvandoJust || carregandoJust}
+            >
+              {salvandoJust && <Spinner size="sm" className="me-1" />}
+              Salvar
+            </Button>
+          </Modal.Footer>
+        </Form>
+      </Modal>
     </div>
   );
 }
